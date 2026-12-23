@@ -1,7 +1,7 @@
 ---
 eip: TBD
 title: Sponsored Transactions
-description: A transaction type in which a payer funds gas from a vault settled per block, while the sender keeps origin and value
+description: Transaction type where a payer funds gas via per-block vault settlement while the sender remains origin and pays value
 author: TBD
 discussions-to: TBD
 status: Draft
@@ -29,11 +29,10 @@ In EIP-1559 transactions, the sender must hold the native asset to pay for gas. 
 for gas prevent an otherwise valid transaction from being included, even when another party is
 willing to fund execution.
 
-An application operating AI agents may want to pay their transaction fees without maintaining a
-separate gas balance for each agent account. Sponsorship should let a payer authorize that
-expenditure while preserving the sender's execution identity and responsibility for transferred
-value. Clients need a common transaction format, authorization procedure, and fee state transition.
-The relationship between sender and payer is outside the scope of this EIP.
+An application operating AI agents, for example, may want to pay their transaction fees without
+maintaining a separate gas balance for each agent account. Sponsorship should let a payer authorize
+that expenditure while preserving the sender's execution identity and responsibility for
+transferred value. How sender and payer coordinate off-chain is outside the scope of this EIP.
 
 A single payer may fund many otherwise independent senders in the same block. If each sponsored
 transaction debits and refunds the payer's balance, every transaction sharing that payer reads and
@@ -64,7 +63,7 @@ specification.
 | `PAYER_AUTHORIZATION_MAGIC` | `0x00` | Domain-separation byte appended to `TX_TYPE` for an EOA payer digest. |
 | `WILL_PAY_SELECTOR` | `0x1e0cf379` | Selector of `ISponsor.willPay(PaymentContext)`. |
 
-The following values are fixed by the chain configuration for each block rather than by this EIP:
+The following parameters are supplied by the chain configuration:
 
 | Chain parameter | Ethereum value | Description |
 | --- | --- | --- |
@@ -72,9 +71,9 @@ The following values are fixed by the chain configuration for each block rather 
 | `MAX_TX_GAS` (`G`) | the EIP-7825 transaction gas limit cap | The maximum gas limit of a single transaction. |
 | `SPONSOR_REGISTRY_ADDRESS` | `0xd0D3FDD3135Cd9D726A17024942922c079D24581` | Address of the chain's `SponsorRegistry`. |
 
-A chain whose configuration bounds block contents differently MAY define `B` as any value that is
-guaranteed to bound the total `gas_used` of a block, for example `M * G` on a chain that caps the
-number of transactions per block at `M`. `B` and `G` MUST be non-zero.
+A chain that limits block capacity differently MAY define `B` as any guaranteed upper bound on a
+block's total `gas_used` (for example, `M * G` on a chain that caps transactions per block at `M`).
+`B` and `G` MUST be non-zero.
 
 Chains SHOULD set `SPONSOR_REGISTRY_ADDRESS` to the [canonical deployment](#canonical-deployment),
 whose address is the Ethereum value above. A chain MAY use another address only for a registry
@@ -108,9 +107,9 @@ TX_TYPE ‖ rlp([
 
 Field semantics (those not listed are as in EIP-1559):
 
-- `chain_id`, `nonce`, `max_priority_fee_per_gas`, `max_fee_per_gas`, and `gas_limit` MUST fit
+- `chain_id`, `nonce`, `max_priority_fee_per_gas`, `max_fee_per_gas`, and `gas_limit` MUST fit in
   unsigned 64-bit integers. `value` is an unsigned 256-bit integer. The fields retain their
-  corresponding RLP scalar encodings; `to`, `data`, and `access_list` use the existing
+  corresponding RLP scalar encodings; `to`, `data`, and `access_list` (EIP-2930) use the existing
   typed-transaction layouts.
 
 - `payer` identifies the account whose `SponsorRegistry` locked balance funds an accepted sponsored
@@ -207,15 +206,15 @@ execution failure, not an invalid transaction. The payer remains responsible for
 2. `payer` MUST be a non-zero 20-byte address.
 
 3. The sender signature `(y_parity, r, s)` over `sender_digest` recovers to an address `sender`
-   whose account nonce equals the transaction nonce. The sender account MUST have empty code or
-   delegation code.
+   whose account nonce equals the transaction nonce. The sender account MUST have empty code or an
+   EIP-7702 delegation indicator (EIP-3607, EIP-7702).
 
 4. For an empty-code payer, `payer_data` MUST be exactly 65 bytes and satisfy "Payer authorization".
    For a non-empty-code payer, authorization MUST satisfy "Contract payer authorization". Both
    authorization paths are subject to the funding conditions below.
 
 5. `max_fee_per_gas` MUST be at least `max_priority_fee_per_gas` and the block base fee. Both fee
-   fields MUST fit unsigned 64-bit integers. `gas_limit` MUST cover the intrinsic gas specified
+   fields MUST fit in unsigned 64-bit integers. `gas_limit` MUST cover the intrinsic gas specified
    under "Gas accounting".
 
 6. Funding eligibility is determined by the payer's vault in `SponsorRegistry`. The same funding
@@ -323,7 +322,7 @@ is.
 
 Payer authorization is selected by the payer account code. Empty-code payers use the ECDSA
 authorization specified under "Payer authorization". Non-empty-code payers, including accounts
-carrying delegation code, use contract authorization.
+carrying an EIP-7702 delegation indicator, use contract authorization.
 
 Before invoking a contract payer, the client MUST verify the `SponsorRegistry` funding conditions
 specified under "Transaction validity". If a funding check fails, the client MUST NOT invoke the
@@ -366,8 +365,8 @@ interface ISponsor {
 Before accepting a deposit or top-up through `lock()` or `lockFor(payer)`, `SponsorRegistry` MUST
 check the payer's account code. For `lock()`, the payer is `msg.sender`; for `lockFor(payer)`, it is
 the specified payer. Empty-code payers are exempt from interface detection. For a non-empty-code
-payer, the Registry MUST probe the payer address, including when that address is a proxy or carries
-delegation code, using [ERC-165](https://eips.ethereum.org/EIPS/eip-165).
+payer, the registry MUST probe the payer address, including when that address is a proxy or carries
+an EIP-7702 delegation indicator, using [ERC-165](https://eips.ethereum.org/EIPS/eip-165).
 
 Each probe MUST be a `STATICCALL` from `SponsorRegistry` to the payer, with a gas limit of `30,000`
 and ABI-encoded `supportsInterface(bytes4)` calldata. The probes MUST run in the following order,
@@ -575,7 +574,7 @@ specified above:
    the payer obligation and sender nonce but reverts the body's value transfer. Funding or
    authorization failure makes the transaction invalid and commits no transaction effects. For
    settlement, `(L_prev, L_final, owed) = (500, 500, 500)` yields `charged = 500` and a final
-   locked balance of `0`, the Registry balance falls by `500`, and the fee recipient receives
+   locked balance of `0`, the registry balance falls by `500`, and the fee recipient receives
    `min(tips, 500)`. A same-block top-up, `(500, 800, 500)`, yields a final locked balance of `300`.
    The defensive bound `(1000, 0, 300)` yields `charged = 0`.
 
@@ -585,12 +584,11 @@ specified above:
    funding checks prevent the authorization call. Verify the fixed function selector, the
    transaction-derived context (including `effectivePriorityFeePerGas` at the executing block's base
    fee and `msg.sender == ctx.sender`), empty `payer_data`, the canonical ABI encoding of `true`,
-   and
-   the specified failure and rollback conditions. A `payer_data` holding another function's
+   and the specified failure and rollback conditions. A `payer_data` holding another function's
    selector MUST NOT change which function is called.
 
 7. **Registry interface detection.** Verify all three probes for initial deposits and top-ups,
-   including `lockFor` by another account. Check the payer target, Registry caller, per-call gas
+   including `lockFor` by another account. Check the payer target, registry caller, per-call gas
    limit, and canonical return values. A failed or malformed probe reverts the deposit. Empty-code
    payers skip detection. Withdrawals and claims remain independent of interface support.
    Contract-payer transaction authorization performs the specified funding checks and `willPay` call
@@ -640,11 +638,11 @@ queue policy remains outside the scope of this EIP. Clients may choose their int
 scheduling while preserving the validity decisions, state transitions, and receipts specified here.
 
 The specification separates three layers. The transaction format, signing domains, authorization
-rules, funding invariant, settlement, and `SponsorRegistry` storage layout are consensus rules and
-are fixed here. The block gas bound `B`, the per-transaction cap `G`, and the withdrawal delay are
-chain parameters, because EVM chains bound block contents in different ways. Mempool policy,
-execution scheduling, Registry administration, and fee distribution beyond the block fee recipient
-are left to implementations.
+rules, funding invariant, settlement, and `SponsorRegistry` storage layout are consensus rules fixed
+by this EIP. The block gas bound `B`, the per-transaction cap `G`, and `SPONSOR_REGISTRY_ADDRESS`
+are chain parameters, because EVM chains size blocks differently and may operate their own registry.
+Mempool policy, execution scheduling, registry administration, and fee distribution beyond the block
+fee recipient are left to implementations.
 
 ### Chain parameters
 
@@ -674,7 +672,7 @@ funding check; its cost is that a top-up cannot fund sponsorship in the same blo
 
 The block fee recipient is credited at settlement rather than after each transaction for the same
 reason: crediting it per transaction would make every sponsored transaction write the same account.
-The Registry's native balance is debited by the same amount as `lock_balance`, so settlement
+The registry's native balance is debited by the same amount as `lock_balance`, so settlement
 neither creates nor strands ether.
 
 ### SponsorRegistry design
@@ -698,9 +696,9 @@ bytecode for the same reason. Settlement needs a delay of only one block; 256 le
 `SPONSOR_REGISTRY_ADDRESS` is a chain parameter with a recommended value rather than a constant.
 Ethereum needs a fixed value, and a shared address lets wallets and tooling work across chains
 without a per-chain table. But some chains cannot run the keyless deployment, and some already
-operate a registry. The recommendation is therefore about the contract first: chains share the
-canonical bytecode and, where possible, its address. Chains that deviate are bound by the registry
-requirements, which are what settlement depends on, rather than by a particular address.
+operate a registry. Chains are therefore encouraged to share the canonical bytecode first, and its
+address where possible. Chains that deviate are bound by the registry requirements, which are what
+settlement depends on, rather than by a particular address.
 
 ### Contract payer calling convention
 
@@ -764,10 +762,10 @@ vector must be regenerated if it changes.
 
 **EIP-8141 (Frame Transaction).** EIP-8141 is a general transaction format for account abstraction
 and post-quantum authentication, in which sponsorship is one capability among many, expressed
-through `VERIFY` frames and the `APPROVE` instruction. This EIP does not modify EIP-8141 and is not
-an alternative to it. It addresses none of signature agility, batching, account migration, or
-post-quantum keys. Its scope is one case: an ECDSA or EIP-7702-delegated sender whose gas is paid by
-another account. The two proposals differ in how that case is handled:
+through `VERIFY` frames and the `APPROVE` instruction. This EIP does not modify EIP-8141 or compete
+with its broader goals (signature agility, batching, account migration, post-quantum keys). It
+targets a narrower case—an ECDSA or EIP-7702-delegated sender whose gas is paid by another
+account—with different trade-offs:
 
 - *Payer funding.* In EIP-8141, `APPROVE` collects the transaction's maximum cost from the payer and
   the unused portion is refunded after execution. Its public mempool admits only transactions in
@@ -797,7 +795,7 @@ transaction origin.
   specified above. Existing ECDSA engines can produce the sender signature and an empty-code payer
   signature. A non-empty-code payer uses contract-specific authorization data passed as
   `PaymentContext.payerData` instead of a second ECDSA signature. New deposits and top-ups for
-  non-empty-code payers must pass the Registry's ERC-165 checks.
+  non-empty-code payers must pass the registry's ERC-165 checks.
 
 - A transaction where `payer` equals `sender` still uses sponsored-transaction authorization,
   `payer_data` gas charging, and `SponsorRegistry` settlement. It does not become an ordinary
@@ -872,27 +870,27 @@ The implementation differs from this specification in three ways:
 
 - **Mempool invalidation.** A pending transaction with an EOA payer depends on the sender's nonce
   and balance, the payer's code being empty, and four vault slots. Those slots change only through
-  the payer's own Registry calls or through settlement. A withdrawal request invalidates all of a
+  the payer's own registry calls or through settlement. A withdrawal request invalidates all of a
   payer's pending transactions at once, but costs the payer a transaction to do so. A contract
   payer's `willPay` may read any state, so its verdict at admission is optimistic: any state change
-  can turn it into a decline. Nodes SHOULD simulate `willPay` against the current head within the
+  can turn it into a decline. Nodes should simulate `willPay` against the current head within the
   `G` cap, limit the number of pending transactions per contract payer, and revalidate on new
-  heads. Nodes MAY decline to propagate transactions with contract payers. Public mempool rules for
+  heads. Nodes may decline to propagate transactions with contract payers. Public mempool rules for
   contract payers are an open question.
 
 - **`willPay` caller.** `willPay` runs with `sender` as `msg.sender` and `tx.origin`, but the
   sender has consented to nothing beyond having its gas paid. A payer that reuses an entry point
   gated on `msg.sender` grants that entry point to anyone who names it as payer. The sender can
   also call `willPay` directly in an ordinary transaction, with any context, and the payer cannot
-  tell that call from a protocol call. A payer MUST NOT let a direct call produce effects that go
+  tell that call from a protocol call. A payer must not let a direct call produce effects that go
   beyond the caller's own accounting.
 
 - **`payerData` trust.** `payerData` is the one context field the sender controls. A payer that
   acts on it, for example a voucher or coupon identifier, is trusting the sender unless the data
   carries its own authentication.
 
-- **Settlement writes.** Settlement changes `lock_balance` without executing Registry code. Contract
-  logic that caches or aggregates `lock_balance` will drift. The Registry storage layout cannot be
+- **Settlement writes.** Settlement changes `lock_balance` without executing registry code. Contract
+  logic that caches or aggregates `lock_balance` will drift. The registry storage layout cannot be
   changed by an ordinary contract upgrade without a corresponding protocol change.
 
 - **Non-canonical registries.** On a chain that uses its own registry, whoever controls that
