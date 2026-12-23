@@ -62,8 +62,6 @@ specification.
 | --- | --- | --- |
 | `TX_TYPE` | `0x53` (provisional) | The sponsored transaction type byte (EIP-2718). |
 | `PAYER_AUTHORIZATION_MAGIC` | `0x00` | Domain-separation byte appended to `TX_TYPE` for an EOA payer digest. |
-| `SPONSOR_REGISTRY_ADDRESS` | `0xd0D3FDD3135Cd9D726A17024942922c079D24581` | Address of the `SponsorRegistry` system contract. |
-| `WITHDRAW_DELAY_BLOCKS` | `256` | Blocks between a `SponsorRegistry` withdrawal request and its claim. |
 | `WILL_PAY_SELECTOR` | `0x1e0cf379` | Selector of `ISponsor.willPay(PaymentContext)`. |
 
 The following values are fixed by the chain configuration for each block rather than by this EIP:
@@ -72,10 +70,15 @@ The following values are fixed by the chain configuration for each block rather 
 | --- | --- | --- |
 | `MAX_BLOCK_GAS` (`B`) | the block's gas limit | An upper bound on the total `gas_used` of all transactions in the block. |
 | `MAX_TX_GAS` (`G`) | the EIP-7825 transaction gas limit cap | The maximum gas limit of a single transaction. |
+| `SPONSOR_REGISTRY_ADDRESS` | `0xd0D3FDD3135Cd9D726A17024942922c079D24581` | Address of the chain's `SponsorRegistry`. |
 
 A chain whose configuration bounds block contents differently MAY define `B` as any value that is
 guaranteed to bound the total `gas_used` of a block, for example `M * G` on a chain that caps the
 number of transactions per block at `M`. `B` and `G` MUST be non-zero.
+
+Chains SHOULD set `SPONSOR_REGISTRY_ADDRESS` to the [canonical deployment](#canonical-deployment),
+whose address is the Ethereum value above. A chain MAY use another address only for a registry
+that meets the [registry requirements](#registry-requirements).
 
 ### Transaction payload
 
@@ -292,7 +295,7 @@ The following state transition applies to transactions that satisfy all validity
    The funding check and the `SponsorRegistry` rules guarantee `charged = owed`. Every transaction
    naming `payer` in block `N` passed the funding check against `L_prev`, so `owed <= W <= L_prev`.
    `lock_balance` can only fall within a block through `claim`, which requires a withdrawal
-   requested at least `WITHDRAW_DELAY_BLOCKS >= 1` blocks earlier. In that case
+   requested at least one block earlier (see "Registry requirements"). In that case
    `withdraw_pending_amount` was already non-zero at block `N - 1`, and no transaction naming that
    payer could pass the funding check in block `N`. The `min` terms are a defensive bound and do
    not cause a block to be rejected.
@@ -418,51 +421,11 @@ with the body's under a single transaction refund cap.
 
 ### SponsorRegistry
 
-`SponsorRegistry` is a system contract at `SPONSOR_REGISTRY_ADDRESS` that holds the native balance
-payers lock to fund sponsored gas. Payers interact with it through ordinary calls. The protocol
-reads its storage directly during validation and writes `lock_balance` directly during settlement,
-so its storage layout is part of consensus. The contract has no owner, upgrade path, or pause.
-
-#### Deployment
-
-`SponsorRegistry` is deployed with a keyless contract-creation transaction, the method used by
-EIP-2935, EIP-4788, EIP-7002, and EIP-7251. The transaction is a pre-EIP-155 legacy transaction
-with a fixed signature, so nobody holds the sender's key and the transaction can only deploy this
-code, at the same address, on any chain that accepts it:
-
-```text
-type      0x0
-nonce     0x0
-to        (empty: contract creation)
-gas       0x7a120
-gasPrice  0xe8d4a51000
-value     0x0
-input     SponsorRegistry initcode (keccak256 0x20f8ac99192331b66d38296cee91aacf75a670e313dd9cdf0131c4922dcb5be4)
-v         0x1b
-r         0x539
-s         0x5353535353535353535353535353535353535353535353535353535353535353
-```
-
-```text
-sender            0x459546D8485aa456A608c896f879D845CD96A430
-address           0xd0D3FDD3135Cd9D726A17024942922c079D24581
-transaction hash  0x85c21918a502187c5c779b13622ff7f714d1f2648609dbbf80df0d962fb949ad
-runtime keccak256 0x43826846cd5b3a384519b1c8a3fb6444dae22c408a9fcee5faccacca06759a1a
-```
-
-The initcode is compiled with solc 0.8.30, EVM version `paris`, the optimizer at 200 runs, and no
-metadata hash. The Solidity source, tests, and a script that rebuilds this transaction are in the
-[canonical SponsorRegistry project](https://github.com/PharosNetwork/examples/tree/main/sponsored-transaction/registry). The initcode is:
-
-```text
-0x6080604052348015600f57600080fd5b506106c78061001f6000396000f3fe6080604052600436106100865760003560e01c80639621a7e4116100595780639621a7e414610161578063d2fa635e14610177578063e6b512d414610197578063f83d08ba146101aa578063f96f3820146101b257600080fd5b806314bf9d2b1461008b5780632e1a7d4d146100e65780634e71d92d14610108578063593557361461011d575b600080fd5b34801561009757600080fd5b506100cc6100a636600461063c565b6001600160a01b0316600090815260208190526040902060028101546003909101549091565b604080519283526020830191909152015b60405180910390f35b3480156100f257600080fd5b5061010661010136600461066c565b6101eb565b005b34801561011457600080fd5b506101066102b2565b34801561012957600080fd5b5061015361013836600461063c565b6001600160a01b031660009081526020819052604090205490565b6040519081526020016100dd565b34801561016d57600080fd5b5061015361010081565b34801561018357600080fd5b5061010661019236600461066c565b6103f5565b6101066101a536600461063c565b61043f565b610106610472565b3480156101be57600080fd5b506101536101cd36600461063c565b6001600160a01b031660009081526020819052604090206001015490565b33600090815260208190526040902060028101541561021d57604051632cd3d71b60e21b815260040160405180910390fd5b805460000361023f57604051630686827b60e51b815260040160405180910390fd5b8054821461026057604051635e03571d60e01b815260040160405180910390fd5b600281018290556102736101004361069b565b600382015560405182815233907ff7774b688d56120b783560a913ee60792a73dfd511812b7be5eccf10d08c6689906020015b60405180910390a25050565b336000908152602081905260408120600281015490918190036102e8576040516383e8949360e01b815260040160405180910390fd5b816003015443101561030d57604051630f2ca6e760e01b815260040160405180910390fd5b8154600090821061031f578254610321565b815b90508083600001600082825461033791906106b4565b9091555050600060028401819055600384015560405181815233907fd8138f8a3f377c5259ca548e70e4c2de94f129f5a11036a15b69513cba2b426a9060200160405180910390a280156103f057604051600090339083908381818185875af1925050503d80600081146103c7576040519150601f19603f3d011682016040523d82523d6000602084013e6103cc565b606091505b50509050806103ee576040516312171d8360e31b815260040160405180910390fd5b505b505050565b336000818152602081815260409182902060010184905590518381527fb8d20798969e4b3f7be30645700e82de207fc6062355ecf09ee9904fabf10718910160405180910390a250565b6001600160a01b0381166104665760405163a26bef6960e01b815260040160405180910390fd5b61046f8161047d565b50565b61047b3361047d565b565b3460000361049e5760405163977657db60e01b815260040160405180910390fd5b6001600160a01b03811660009081526020819052604090206002810154156104d957604051632cd3d71b60e21b815260040160405180910390fd5b6001600160a01b0382163b15610552576104fc826301ffc9a760e01b60016105af565b15806105195750610517826001600160e01b031960006105af565b155b80610534575061053282631e0cf37960e01b60016105af565b155b156105525760405163df4795c760e01b815260040160405180910390fd5b34816000016000828254610566919061069b565b909155505080546040516001600160a01b038416917fd4665e3049283582ba6f9eba07a5b3e12dab49e02da99e8927a47af5d134bea5916102a691348252602082015260400190565b604080516001600160e01b031984166024808301919091528251808303909101815260449091019091526020810180516001600160e01b03166301ffc9a760e01b1790526000908183610603576000610606565b60015b60ff16905060008083516020850189617530fa60203d148116156106325760206000803e816000511493505b5050509392505050565b60006020828403121561064e57600080fd5b81356001600160a01b038116811461066557600080fd5b9392505050565b60006020828403121561067e57600080fd5b5035919050565b634e487b7160e01b600052601160045260246000fd5b808201808211156106ae576106ae610685565b92915050565b818103818111156106ae576106ae61068556
-```
-
-Deployment uses 427,958 gas.
-
-To deploy, any account sends `gas * gasPrice` (0.5 ether) to the sender, then broadcasts the signed
-transaction. The deployment SHOULD happen before activation. At activation, if the code at
-`SPONSOR_REGISTRY_ADDRESS` is not the runtime code above, sponsored transactions are invalid.
+`SponsorRegistry` is the contract at `SPONSOR_REGISTRY_ADDRESS` that holds the native balance payers
+lock to fund sponsored gas. Payers interact with it through ordinary calls. The protocol reads its
+storage directly during validation and writes `lock_balance` directly during settlement, so its
+storage layout is part of consensus. This section specifies what any registry must provide, then
+the canonical contract that chains SHOULD deploy.
 
 #### Storage layout
 
@@ -513,7 +476,8 @@ A vault is either *sponsoring* (`withdraw_pending_amount = 0`) or *leaving*
 - `setMaxGasPrice(maxGasPrice)` sets the caller's `max_gasprice`.
 - `withdraw(amount)` MUST revert unless the vault is sponsoring, `lock_balance` is non-zero, and
   `amount` equals `lock_balance`. It sets `withdraw_pending_amount = amount` and
-  `withdraw_ready_block = block.number + WITHDRAW_DELAY_BLOCKS`. No funds move.
+  `withdraw_ready_block = block.number + D`, where `D` is the registry's withdrawal delay. No funds
+  move.
 - `claim()` MUST revert unless a withdrawal is pending and `block.number >= withdraw_ready_block`.
   It pays `min(withdraw_pending_amount, lock_balance)` to the caller, subtracts that amount from
   `lock_balance`, and clears both withdrawal fields, returning the vault to sponsoring.
@@ -521,8 +485,69 @@ A vault is either *sponsoring* (`withdraw_pending_amount = 0`) or *leaving*
 The native balance of `SPONSOR_REGISTRY_ADDRESS` is at least the sum of all `lock_balance` values:
 `lock` adds to both, while `claim` and settlement subtract the same amount from both.
 
-Because the contract has no administrative functions, a change to its behavior or layout requires a
-new deployment at a new address and a protocol change that points to it.
+#### Registry requirements
+
+Settlement can always collect what a block owes only if the registry preserves the properties the
+funding check relies on. A registry at `SPONSOR_REGISTRY_ADDRESS` MUST:
+
+1. use the storage layout and implement the interface and behavior specified above;
+2. use a withdrawal delay `D` of at least one block;
+3. lower `lock_balance` only through `claim`, apart from settlement itself;
+4. keep no value derived from `lock_balance`.
+
+A registry MAY add functions, such as administrative controls, that preserve these properties.
+
+#### Canonical deployment
+
+This EIP defines a canonical `SponsorRegistry`. It meets the requirements above, has no owner,
+upgrade path, or pause, and uses a withdrawal delay of 256 blocks. It is deployed with a keyless
+contract-creation transaction, the method used by EIP-2935, EIP-4788, EIP-7002, and EIP-7251. The
+transaction is a pre-EIP-155 legacy transaction with a fixed signature, so nobody holds the
+sender's key, and the transaction can only deploy this code, at the same address, on any chain
+that accepts it:
+
+```text
+type      0x0
+nonce     0x0
+to        (empty: contract creation)
+gas       0x7a120
+gasPrice  0xe8d4a51000
+value     0x0
+input     SponsorRegistry initcode (keccak256 0x20f8ac99192331b66d38296cee91aacf75a670e313dd9cdf0131c4922dcb5be4)
+v         0x1b
+r         0x539
+s         0x5353535353535353535353535353535353535353535353535353535353535353
+```
+
+```text
+sender            0x459546D8485aa456A608c896f879D845CD96A430
+address           0xd0D3FDD3135Cd9D726A17024942922c079D24581
+transaction hash  0x85c21918a502187c5c779b13622ff7f714d1f2648609dbbf80df0d962fb949ad
+runtime keccak256 0x43826846cd5b3a384519b1c8a3fb6444dae22c408a9fcee5faccacca06759a1a
+```
+
+The initcode is compiled with solc 0.8.30, EVM version `paris`, the optimizer at 200 runs, and no
+metadata hash. The Solidity source, tests, and a script that rebuilds this transaction are in the
+[canonical SponsorRegistry project](https://github.com/PharosNetwork/examples/tree/main/sponsored-transaction/registry). The initcode is:
+
+```text
+0x6080604052348015600f57600080fd5b506106c78061001f6000396000f3fe6080604052600436106100865760003560e01c80639621a7e4116100595780639621a7e414610161578063d2fa635e14610177578063e6b512d414610197578063f83d08ba146101aa578063f96f3820146101b257600080fd5b806314bf9d2b1461008b5780632e1a7d4d146100e65780634e71d92d14610108578063593557361461011d575b600080fd5b34801561009757600080fd5b506100cc6100a636600461063c565b6001600160a01b0316600090815260208190526040902060028101546003909101549091565b604080519283526020830191909152015b60405180910390f35b3480156100f257600080fd5b5061010661010136600461066c565b6101eb565b005b34801561011457600080fd5b506101066102b2565b34801561012957600080fd5b5061015361013836600461063c565b6001600160a01b031660009081526020819052604090205490565b6040519081526020016100dd565b34801561016d57600080fd5b5061015361010081565b34801561018357600080fd5b5061010661019236600461066c565b6103f5565b6101066101a536600461063c565b61043f565b610106610472565b3480156101be57600080fd5b506101536101cd36600461063c565b6001600160a01b031660009081526020819052604090206001015490565b33600090815260208190526040902060028101541561021d57604051632cd3d71b60e21b815260040160405180910390fd5b805460000361023f57604051630686827b60e51b815260040160405180910390fd5b8054821461026057604051635e03571d60e01b815260040160405180910390fd5b600281018290556102736101004361069b565b600382015560405182815233907ff7774b688d56120b783560a913ee60792a73dfd511812b7be5eccf10d08c6689906020015b60405180910390a25050565b336000908152602081905260408120600281015490918190036102e8576040516383e8949360e01b815260040160405180910390fd5b816003015443101561030d57604051630f2ca6e760e01b815260040160405180910390fd5b8154600090821061031f578254610321565b815b90508083600001600082825461033791906106b4565b9091555050600060028401819055600384015560405181815233907fd8138f8a3f377c5259ca548e70e4c2de94f129f5a11036a15b69513cba2b426a9060200160405180910390a280156103f057604051600090339083908381818185875af1925050503d80600081146103c7576040519150601f19603f3d011682016040523d82523d6000602084013e6103cc565b606091505b50509050806103ee576040516312171d8360e31b815260040160405180910390fd5b505b505050565b336000818152602081815260409182902060010184905590518381527fb8d20798969e4b3f7be30645700e82de207fc6062355ecf09ee9904fabf10718910160405180910390a250565b6001600160a01b0381166104665760405163a26bef6960e01b815260040160405180910390fd5b61046f8161047d565b50565b61047b3361047d565b565b3460000361049e5760405163977657db60e01b815260040160405180910390fd5b6001600160a01b03811660009081526020819052604090206002810154156104d957604051632cd3d71b60e21b815260040160405180910390fd5b6001600160a01b0382163b15610552576104fc826301ffc9a760e01b60016105af565b15806105195750610517826001600160e01b031960006105af565b155b80610534575061053282631e0cf37960e01b60016105af565b155b156105525760405163df4795c760e01b815260040160405180910390fd5b34816000016000828254610566919061069b565b909155505080546040516001600160a01b038416917fd4665e3049283582ba6f9eba07a5b3e12dab49e02da99e8927a47af5d134bea5916102a691348252602082015260400190565b604080516001600160e01b031984166024808301919091528251808303909101815260449091019091526020810180516001600160e01b03166301ffc9a760e01b1790526000908183610603576000610606565b60015b60ff16905060008083516020850189617530fa60203d148116156106325760206000803e816000511493505b5050509392505050565b60006020828403121561064e57600080fd5b81356001600160a01b038116811461066557600080fd5b9392505050565b60006020828403121561067e57600080fd5b5035919050565b634e487b7160e01b600052601160045260246000fd5b808201808211156106ae576106ae610685565b92915050565b818103818111156106ae576106ae61068556
+```
+
+Deployment uses 427,958 gas.
+
+To deploy, any account sends `gas * gasPrice` (0.5 ether) to the sender, then broadcasts the signed
+transaction. While this EIP is a Draft, any change to the contract changes this address.
+
+Chains SHOULD deploy the canonical contract with this transaction. A chain that cannot process
+the transaction, for example because it rejects pre-EIP-155 transactions or prices contract
+creation differently, MAY deploy the same initcode by other means and set
+`SPONSOR_REGISTRY_ADDRESS` to the resulting address. A chain that needs different registry
+behavior MAY deploy its own registry that meets the requirements above.
+
+On Ethereum, sponsored transactions are invalid while the code at `SPONSOR_REGISTRY_ADDRESS`
+differs from the canonical runtime code. Other chains MUST have their registry in place before
+activation.
 
 ## Test Cases
 
@@ -559,7 +584,8 @@ specified above:
    When `payer` equals `sender`, apply the same separate vault and ordinary-balance checks. Failed
    funding checks prevent the authorization call. Verify the fixed function selector, the
    transaction-derived context (including `effectivePriorityFeePerGas` at the executing block's base
-   fee and `msg.sender == ctx.sender`), empty `payer_data`, the canonical ABI encoding of `true`, and
+   fee and `msg.sender == ctx.sender`), empty `payer_data`, the canonical ABI encoding of `true`,
+   and
    the specified failure and rollback conditions. A `payer_data` holding another function's
    selector MUST NOT change which function is called.
 
@@ -666,9 +692,15 @@ The canonical contract is deployed with a keyless transaction so that it has the
 every chain that accepts the transaction, and so that no one holds a key that could change it. It
 has no administrative functions because the protocol writes its storage, and an upgrade could
 otherwise change consensus-relevant behavior without a fork. It targets the `paris` EVM so that
-chains without `PUSH0` can deploy the same bytecode. `WITHDRAW_DELAY_BLOCKS` is a constant in the
-bytecode for the same reason. 256 blocks is enough for every transaction admitted before a
-withdrawal request to be settled.
+chains without `PUSH0` can deploy the same bytecode. Its withdrawal delay is a constant in the
+bytecode for the same reason. Settlement needs a delay of only one block; 256 leaves a margin.
+
+`SPONSOR_REGISTRY_ADDRESS` is a chain parameter with a recommended value rather than a constant.
+Ethereum needs a fixed value, and a shared address lets wallets and tooling work across chains
+without a per-chain table. But some chains cannot run the keyless deployment, and some already
+operate a registry. The recommendation is therefore about the contract first: chains share the
+canonical bytecode and, where possible, its address. Chains that deviate are bound by the registry
+requirements, which are what settlement depends on, rather than by a particular address.
 
 ### Contract payer calling convention
 
@@ -771,9 +803,9 @@ transaction origin.
   `payer_data` gas charging, and `SponsorRegistry` settlement. It does not become an ordinary
   EIP-1559 transaction.
 
-- Chains that reject pre-EIP-155 transactions must accept the `SponsorRegistry` deployment
-  transaction once, for example through an allow-unprotected-transactions setting, to obtain
-  `SPONSOR_REGISTRY_ADDRESS`.
+- Chains that reject pre-EIP-155 transactions must accept the canonical deployment transaction
+  once, for example through an allow-unprotected-transactions setting, or deploy the canonical
+  initcode at another address as described under "Canonical deployment".
 
 ## Reference Implementation
 
@@ -782,15 +814,17 @@ The canonical `SponsorRegistry`, its tests, and the deployment script are in the
 
 A client implementation runs on the Pharos network. It instantiates the chain parameters as
 `B = M * G`, where `M` is Pharos's maximum number of transactions per block, and `G` is its governed
-per-transaction gas cap. It differs from this specification in three ways:
+per-transaction gas cap, and sets `SPONSOR_REGISTRY_ADDRESS` to its own registry at
+`0x6971878d08a820dcd2ac83a879752788ade4f6c5`. That registry has the canonical storage layout and
+interface, is upgradeable by chain governance, and makes the withdrawal delay a governed parameter.
+The implementation differs from this specification in three ways:
 
 - Pharos orders transactions before executing them, so it handles funding and authorization
   failures at execution as described in [Order-then-execute chains](#order-then-execute-chains),
   not as invalid transactions.
 - It records priority fees per block proposer and distributes them per epoch, instead of crediting
   a block fee recipient.
-- It uses its own upgradeable Registry deployment with a governed withdrawal delay, at
-  `0x6971878d08a820dcd2ac83a879752788ade4f6c5`, with the same storage layout and interface.
+- Its registry does not yet perform the ERC-165 checks under "Registry interface validation".
 
 ## Security Considerations
 
@@ -860,3 +894,9 @@ per-transaction gas cap. It differs from this specification in three ways:
 - **Settlement writes.** Settlement changes `lock_balance` without executing Registry code. Contract
   logic that caches or aggregates `lock_balance` will drift. The Registry storage layout cannot be
   changed by an ordinary contract upgrade without a corresponding protocol change.
+
+- **Non-canonical registries.** On a chain that uses its own registry, whoever controls that
+  registry's code can break the registry requirements, for example with an upgrade that lets
+  `lock_balance` fall outside `claim`. Settlement could then fail to collect what a block owes. The
+  canonical contract avoids this by having no upgrade path. A chain that uses an upgradeable
+  registry relies on its governance to preserve the requirements.
