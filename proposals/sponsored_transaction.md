@@ -1,36 +1,27 @@
-# EIP: Sponsored Transactions
-
-## Contents
-
-- [Abstract](#abstract)
-- [Motivation](#motivation)
-- [Specification](#specification)
-  - [Parameters](#parameters)
-  - [Transaction payload](#transaction-payload)
-  - [Sender authorization](#sender-authorization)
-  - [Payer authorization](#payer-authorization)
-  - [Transaction validity](#transaction-validity)
-  - [Gas accounting (state transition)](#gas-accounting-state-transition)
-  - [Receipt](#receipt)
-  - [Contract payer authorization](#contract-payer-authorization)
-- [Test Cases](#test-cases)
-- [Rationale](#rationale)
-- [Backwards Compatibility](#backwards-compatibility)
-- [Security Considerations](#security-considerations)
+---
+eip: TBD
+title: Sponsored Transactions
+description: A transaction type in which a payer funds gas from a vault settled per block, while the sender keeps origin and value
+author: TBD
+discussions-to: TBD
+status: Draft
+type: Standards Track
+category: Core
+created: TBD
+requires: 165, 1559, 2718, 2930, 3607, 7702, 7825
+---
 
 ## Abstract
 
-This EIP introduces a sponsored transaction type, `TX_TYPE` (`0x53`), under EIP-2718. A designated
-`payer` funds gas from its `SponsorRegistry` vault, while the `sender` supplies `value` and remains
-the transaction origin and the caller of the initial EVM message. The `payer` may be the `sender`.
+This EIP introduces a sponsored transaction type, `TX_TYPE`, under EIP-2718. A designated `payer`
+funds gas from its `SponsorRegistry` vault, while the `sender` supplies `value` and remains the
+transaction origin and the caller of the initial EVM message. The `payer` may be the `sender`.
 
-Sender authorization uses ECDSA. A `payer` with empty account code authorizes gas expenditure with
-an ECDSA signature over a separate digest. A `payer` with non-empty code authorizes it through a
-contract call.
-
-This EIP specifies the 14-field transaction payload, signing domains, authorization checks, and gas
-accounting. The payload carries `payer_data` without an authorization-kind byte, and the `sender` is
-recovered from its signature.
+The sender authorizes the transaction with an ECDSA signature. A `payer` with empty account code
+authorizes gas expenditure with an ECDSA signature over a separate digest; a `payer` with non-empty
+code authorizes it through a contract call. Funding is checked against the payer's vault as of the
+previous block, and fees are settled from the vault once per block rather than debited per
+transaction.
 
 ## Motivation
 
@@ -43,6 +34,17 @@ separate gas balance for each agent account. Sponsorship should let a payer auth
 expenditure while preserving the sender's execution identity and responsibility for transferred
 value. Clients need a common transaction format, authorization procedure, and fee state transition.
 The relationship between sender and payer is outside the scope of this EIP.
+
+A single payer may fund many otherwise independent senders in the same block. If each sponsored
+transaction debits and refunds the payer's balance, every transaction sharing that payer reads and
+writes the same account, and spending by the payer can invalidate transactions that were valid when
+admitted. This EIP checks funding against a vault snapshot from the previous block and settles
+fees once per block, so transactions sharing a payer do not depend on each other through the
+payer's balance.
+
+This EIP is narrower than general account-abstraction proposals such as EIP-8141. It adds no
+opcodes, frame modes, or account semantics, and it is intended to coexist with them; see
+[Relationship to other proposals](#relationship-to-other-proposals).
 
 ## Specification
 
@@ -58,8 +60,22 @@ specification.
 
 | Parameter | Value | Description |
 | --- | --- | --- |
-| `TX_TYPE` | `0x53` | The sponsored transaction type byte (EIP-2718). |
+| `TX_TYPE` | `0x53` (provisional) | The sponsored transaction type byte (EIP-2718). |
 | `PAYER_AUTHORIZATION_MAGIC` | `0x00` | Domain-separation byte appended to `TX_TYPE` for an EOA payer digest. |
+| `SPONSOR_REGISTRY_ADDRESS` | TBD | Address of the `SponsorRegistry` system contract. |
+| `WILL_PAY_SELECTOR` | `0x1e0cf379` | Selector of `ISponsor.willPay(PaymentContext)`. |
+
+The following values are fixed by the chain configuration for each block rather than by this EIP:
+
+| Chain parameter | Ethereum value | Description |
+| --- | --- | --- |
+| `MAX_BLOCK_GAS` (`B`) | the block's gas limit | An upper bound on the total `gas_used` of all transactions in the block. |
+| `MAX_TX_GAS` (`G`) | the EIP-7825 transaction gas limit cap | The maximum gas limit of a single transaction. |
+| `WITHDRAW_DELAY_BLOCKS` | TBD (at least `1`) | Blocks between a `SponsorRegistry` withdrawal request and its claim. |
+
+A chain whose configuration bounds block contents differently MAY define `B` as any value that is
+guaranteed to bound the total `gas_used` of a block, for example `M * G` on a chain that caps the
+number of transactions per block at `M`. `B`, `G`, and `WITHDRAW_DELAY_BLOCKS` MUST be non-zero.
 
 ### Transaction payload
 
@@ -72,8 +88,8 @@ signature. The payload MUST contain exactly 14 fields:
 TX_TYPE ‖ rlp([
   chain_id,                  # uint64
   nonce,                     # uint64
-  max_priority_fee_per_gas,   # uint64
-  max_fee_per_gas,            # uint64
+  max_priority_fee_per_gas,  # uint64
+  max_fee_per_gas,           # uint64
   gas_limit,                 # uint64
   to,                        # 20-byte address, or empty for contract creation
   value,                     # uint256
@@ -104,8 +120,6 @@ Field semantics (those not listed are as in EIP-1559):
   signature encoded as `r ‖ s ‖ y_parity`, where `r` and `s` are 32-byte big-endian integers and
   `y_parity` is one byte (`0x00` or `0x01`). For a non-empty-code payer it is contract-specific
   authorization data passed as `PaymentContext.payerData`.
-
-- The payload contains no `payer_auth_kind` or `sender_auth_kind` field.
 
 - `(y_parity, r, s)` is the `sender`'s ECDSA signature. The recovered `sender` is the transaction
   origin and the caller of the initial EVM message. Naming a `payer` does not substitute the `payer`
@@ -164,33 +178,30 @@ The payer authorization binds `chain_id`, `sender`, `nonce`, the fee parameters,
 does not bind `to`, `value`, `data`, or `access_list`. The sender signature covers all unsigned
 transaction fields, including the call, `payer`, and `payer_data`.
 
-The EOA `payer` signature is carried as one 65-byte string in `payer_data`. The `sender` signature
-occupies the top-level RLP integer fields `y_parity`, `r`, and `s`. Clients MUST decode these two
-representations separately.
+The EOA `payer` signature is carried as one 65-byte string in `payer_data`, whereas the `sender`
+signature occupies the top-level RLP integer fields `y_parity`, `r`, and `s`.
 
-The `sender` preimage starts with `TX_TYPE` followed by an RLP list. The EOA `payer` preimage starts
-with `TX_TYPE` followed by `PAYER_AUTHORIZATION_MAGIC` (`0x00`) and an RLP list. This extra
-`payer`-domain byte separates the two signing preimages.
+The `sender` preimage is `TX_TYPE` followed by an RLP list. The EOA `payer` preimage inserts
+`PAYER_AUTHORIZATION_MAGIC` (`0x00`) between `TX_TYPE` and the RLP list. Because an RLP list
+encoding never begins with `0x00`, the two preimages cannot collide.
 
 ### Transaction validity
 
-A sponsored transaction MUST satisfy the transaction encoding, sender authorization, nonce, fee,
-intrinsic-gas, funding, and payer-authorization requirements specified in this EIP. These checks
-MUST use the state and block context prescribed for each check. Admission-time checks do not replace
+A sponsored transaction MUST satisfy the requirements below, each evaluated against the state and
+block context prescribed for it. Admission-time checks (mempool acceptance) do not replace
 validation against that context.
 
-A transaction that fails a funding check or payer authorization is invalid and MUST NOT be included
-in a valid block. Validation of an invalid transaction MUST NOT commit state changes, logs, refunds,
-nonce increments, or fee charges.
+A transaction that fails any of these requirements, including a funding check or payer
+authorization, is invalid and MUST NOT be included in a valid block. Validation of an invalid
+transaction MUST NOT commit state changes, logs, refunds, nonce increments, or fee charges.
 
-A transaction body that reverts or exhausts its available gas after successful validation produces
-an execution failure. The payer remains responsible for the applicable transaction gas charges.
+A transaction body that reverts or exhausts its available gas after successful validation is an
+execution failure, not an invalid transaction. The payer remains responsible for its gas charges.
 
 1. `TX_TYPE` is recognized and the payload RLP-decodes to exactly the field list above, with each
    field well-typed.
 
-2. `payer` MUST be a non-zero 20-byte address. There are no authorization-kind fields; a payload
-   with extra fields fails the exact field-count check.
+2. `payer` MUST be a non-zero 20-byte address.
 
 3. The sender signature `(y_parity, r, s)` over `sender_digest` recovers to an address `sender`
    whose account nonce equals the transaction nonce. The sender account MUST have empty code or
@@ -208,11 +219,12 @@ an execution failure. The payer remains responsible for the applicable transacti
    checks apply to EOA and contract payers. No separate payer allowlist or registration flag is
    required. Passing the funding checks does not establish payer authorization.
 
-   Let `M` and `G` be the maximum transaction count per block and maximum gas limit per transaction
-   supplied by the chain configuration for the block, and let `P` be the vault's `max_gasprice`. The
-   water level is `W = min(M * G * P, 2^256 - 1)`, computed without intermediate overflow. A zero
-   `M` or `G` makes the transaction invalid. The vault MUST have `withdraw_pending_amount = 0` and
-   `lock_balance >= W`.
+   Let `P` be the vault's `max_gasprice`. The water level is `W = min(B * P, 2^256 - 1)`, computed
+   without intermediate overflow. The vault MUST have `withdraw_pending_amount = 0` and
+   `lock_balance >= W`. A `max_gasprice` of zero sponsors no transaction with a non-zero gas price.
+
+   `W` bounds everything one block can bill a payer: each accepted transaction pays at most `P` per
+   gas, and the block's total `gas_used` is at most `B`.
 
    Admission reads the latest committed vault state and requires `max_fee_per_gas <= P`. Validation
    for block `N` reads the vault at block `N - 1` and requires `effective_gas_price <= P`. A top-up
@@ -237,9 +249,7 @@ priority_fee_per_gas = min(max_priority_fee_per_gas, max_fee_per_gas - base_fee_
 effective_gas_price  = base_fee_per_gas + priority_fee_per_gas
 ```
 
-The following state transition applies only to transactions that satisfy all validity requirements.
-Funding or payer-authorization failure makes the transaction invalid; validation MUST NOT commit
-state changes, logs, refunds, nonce increments, or fee charges.
+The following state transition applies to transactions that satisfy all validity requirements.
 
 1. **Funding check.** Evaluate the `SponsorRegistry` funding conditions described under "Transaction
    validity", using the prescribed block context and effective gas price. The sender supplies
@@ -263,20 +273,29 @@ state changes, logs, refunds, nonce increments, or fee charges.
    Unused gas and allowed refunds reduce this amount. Since gas was not prepaid from an ordinary
    account balance, no corresponding gas refund is credited to `sender` or `payer`.
 
-6. **Settlement and fee split.** For each `payer` in block `N`, let `owed` be the sum of its
-   recorded fee obligations, `L_prev` its locked balance at block `N - 1`, and `L_final` the locked
-   balance after the block's transaction writes but before settlement. If the block has no write to
-   that slot, `L_final = L_prev`.
+6. **Settlement.** After the last transaction of block `N` and before the block's state root is
+   computed, process each `payer` with recorded obligations in ascending address order. Let `owed`
+   be the sum of its fee obligations, `tips` the sum of the priority components
+   (`gas_used * priority_fee_per_gas`) of its transactions, `L_prev` its `lock_balance` at block
+   `N - 1`, and `L_final` its `lock_balance` after the block's last transaction. Then:
 
-   Debit `charged = min(owed, L_prev, L_final)` and store `L_final - charged` before sealing block
-   `N`. Funds locked in block `N` do not increase `L_prev`.
+   ```text
+   charged = min(owed, L_prev, L_final)
+   vaults[payer].lock_balance  = L_final - charged
+   balance(SPONSOR_REGISTRY_ADDRESS) -= charged
+   balance(block fee recipient)      += min(tips, charged)
+   ```
 
-   If `charged < owed`, keep the partial debit; the shortfall does not reject or roll back the block
-   and is not retried or `charged` to the `sender`. Settlement does not revise transaction receipts
-   or priority fees.
+   The remainder, `charged - min(tips, charged)`, is the base-fee component and is burned. Funds
+   locked in block `N` do not increase `L_prev`. Settlement does not alter transaction receipts.
 
-   The priority component is `gas_used * priority_fee_per_gas`; the base-fee component is excluded
-   from the block-author tip.
+   The funding check and the `SponsorRegistry` rules guarantee `charged = owed`. Every transaction
+   naming `payer` in block `N` passed the funding check against `L_prev`, so `owed <= W <= L_prev`.
+   `lock_balance` can only fall within a block through `claim`, which requires a withdrawal
+   requested at least `WITHDRAW_DELAY_BLOCKS >= 1` blocks earlier. In that case
+   `withdraw_pending_amount` was already non-zero at block `N - 1`, and no transaction naming that
+   payer could pass the funding check in block `N`. The `min` terms are a defensive bound and do
+   not cause a block to be rejected.
 
 If the transaction body reverts after sponsorship is accepted, the payer still owes
 `gas_used * effective_gas_price`, the sender nonce increment persists, and the body's value transfer
@@ -320,7 +339,7 @@ struct PaymentContext {
     uint64 nonce;
     uint64 gasLimit;
     uint256 maxFeePerGas;
-    uint256 maxPriorityFeePerGas;
+    uint256 effectivePriorityFeePerGas;
     Call[] calls;
     bytes payerData;
 }
@@ -369,19 +388,23 @@ funding checks and `willPay` authorization specified here.
 
 #### Transaction authorization
 
-The client MUST construct the calldata for `willPay(PaymentContext)`, whose function selector is
-`0x1e0cf379`. The call is non-static, uses `sender` as its caller, transfers zero value, and starts
-at call depth 1.
+The client MUST construct the calldata itself as `WILL_PAY_SELECTOR` followed by the ABI encoding
+of a `PaymentContext`. `payer_data` is never used as calldata. The call is non-static, has `sender`
+as both caller and `tx.origin`, transfers zero value, and starts at call depth 1.
 
-The client MUST derive the context fields from the transaction. `sender` is the recovered sender
-address. `calls` MUST contain exactly one element containing the transaction's destination, value,
-and data; the destination is the zero address for contract creation. `payerData` MUST contain
-`payer_data` unchanged. This field is interpreted by the payer contract and MAY be empty.
+The client MUST derive every context field except `payerData` from the transaction:
 
-Let `G` be the block's configured maximum gas limit per transaction. The authorization cap is
-`min(G, 20,000,000)`, or `20,000,000` if `G` is zero. The zero-`G` funding rejection rule still
-applies. The call receives `min(cap, gas remaining after intrinsic gas)`. A non-positive allowance
-causes authorization failure.
+- `chainId`, `nonce`, `gasLimit`, and `maxFeePerGas` are the transaction's fields.
+- `sender` is the recovered sender address.
+- `effectivePriorityFeePerGas` is `priority_fee_per_gas` at the base fee of the block in which the
+  call runs, as defined under "Gas accounting". It is not the signed `max_priority_fee_per_gas`.
+- `calls` MUST contain exactly one element holding the transaction's destination, value, and data.
+  The destination is the zero address for contract creation.
+- `payerData` is `payer_data`, unchanged. It is interpreted only by the payer contract and MAY be
+  empty.
+
+The call receives `min(G, gas remaining after intrinsic gas)`. A non-positive allowance causes
+authorization failure.
 
 Gas consumed by the authorization call is deducted from the transaction's remaining gas.
 Authorization succeeds only if the call succeeds, returns the canonical ABI encoding of `true`
@@ -393,8 +416,72 @@ and refund counter MUST be discarded. Accepted authorization preserves its write
 the transaction body later fails. Its logs precede the body logs, and its refund counter is combined
 with the body's under a single transaction refund cap.
 
-Sender authorization uses ECDSA. The payload contains neither `sender_auth_kind` nor an explicit
-`sender` field.
+### SponsorRegistry
+
+`SponsorRegistry` is a system contract at `SPONSOR_REGISTRY_ADDRESS` that holds the native balance
+payers lock to fund sponsored gas. Payers interact with it through ordinary calls. The protocol
+reads its storage directly during validation and writes `lock_balance` directly during settlement,
+so its storage layout is part of consensus. The deployment mechanism at activation is TBD.
+
+#### Storage layout
+
+Vaults are stored in a mapping at slot `0`, keyed by payer address. For a payer `a`, let
+`base = keccak256(left_pad_32(a) ‖ left_pad_32(0))`. Each field occupies a full slot:
+
+| Slot | Field | Meaning |
+| --- | --- | --- |
+| `base + 0` | `lock_balance` | Balance available to fund sponsored gas. |
+| `base + 1` | `max_gasprice` | Highest effective gas price the payer sponsors. |
+| `base + 2` | `withdraw_pending_amount` | Non-zero while a withdrawal is pending. |
+| `base + 3` | `withdraw_ready_block` | First block in which the pending withdrawal may be claimed. |
+
+Upgrades MUST NOT reorder or repack these fields. The contract MUST NOT maintain any value derived
+from `lock_balance` (such as a total), because settlement changes `lock_balance` without executing
+contract code.
+
+#### Interface
+
+```solidity
+interface ISponsorRegistry {
+    function lock() external payable;
+    function lockFor(address payer) external payable;
+    function setMaxGasPrice(uint256 maxGasPrice) external;
+    function withdraw(uint256 amount) external;
+    function claim() external;
+
+    function lockedBalanceOf(address payer) external view returns (uint256);
+    function maxGasPriceOf(address payer) external view returns (uint256);
+    function withdrawalOf(address payer)
+        external
+        view
+        returns (uint256 amount, uint256 readyBlock);
+
+    event Locked(address indexed payer, uint256 amount, uint256 newBalance);
+    event MaxGasPriceSet(address indexed payer, uint256 maxGasPrice);
+    event WithdrawRequested(address indexed payer, uint256 amount);
+    event Claimed(address indexed payer, uint256 amount);
+}
+```
+
+A vault is either *sponsoring* (`withdraw_pending_amount = 0`) or *leaving*
+(`withdraw_pending_amount != 0`). The functions behave as follows:
+
+- `lock()` and `lockFor(payer)` add `msg.value` to the payer's `lock_balance`. They MUST revert if
+  `msg.value` is zero, if the vault is leaving, if `lockFor` names the zero address, or if the
+  interface check under "Registry interface validation" fails.
+- `setMaxGasPrice(maxGasPrice)` sets the caller's `max_gasprice`.
+- `withdraw(amount)` MUST revert unless the vault is sponsoring, `lock_balance` is non-zero, and
+  `amount` equals `lock_balance`. It sets `withdraw_pending_amount = amount` and
+  `withdraw_ready_block = block.number + WITHDRAW_DELAY_BLOCKS`. No funds move.
+- `claim()` MUST revert unless a withdrawal is pending and `block.number >= withdraw_ready_block`.
+  It pays `min(withdraw_pending_amount, lock_balance)` to the caller, subtracts that amount from
+  `lock_balance`, and clears both withdrawal fields, returning the vault to sponsoring.
+
+The native balance of `SPONSOR_REGISTRY_ADDRESS` is at least the sum of all `lock_balance` values:
+`lock` adds to both, while `claim` and settlement subtract the same amount from both.
+
+Administrative functions such as pausing or upgrading are outside the scope of this EIP. If a
+deployment provides them, they SHOULD NOT be able to block `claim`.
 
 ## Test Cases
 
@@ -421,15 +508,19 @@ specified above:
    component, and the absence of an ordinary-account gas prepayment or refund. A body revert retains
    the payer obligation and sender nonce but reverts the body's value transfer. Funding or
    authorization failure makes the transaction invalid and commits no transaction effects. For
-   settlement, `(L_prev, L_final, owed) = (1000, 0, 300)` yields `charged = 0` and a final locked
-   balance of `0`; `(500, 500, 500)` yields `charged = 500` and a final locked balance of `0`.
+   settlement, `(L_prev, L_final, owed) = (500, 500, 500)` yields `charged = 500` and a final
+   locked balance of `0`, the Registry balance falls by `500`, and the fee recipient receives
+   `min(tips, 500)`. A same-block top-up, `(500, 800, 500)`, yields a final locked balance of `300`.
+   The defensive bound `(1000, 0, 300)` yields `charged = 0`.
 
-6. **Funding and contract authorization.** Check the vault water level, pending withdrawal, and
-   `max_gasprice` conditions, and the sender's `value` balance at normal admission. When `payer`
-   equals `sender`, apply the same separate vault and ordinary-balance checks. Failed funding checks
-   prevent the authorization call. Verify the fixed function selector, the transaction-derived
-   context, empty `payer_data`, the canonical ABI encoding of `true`, and the specified failure and
-   rollback conditions.
+6. **Funding and contract authorization.** Check the water level `B * max_gasprice`, the pending
+   withdrawal, and `max_gasprice` conditions, and the sender's `value` balance at normal admission.
+   When `payer` equals `sender`, apply the same separate vault and ordinary-balance checks. Failed
+   funding checks prevent the authorization call. Verify the fixed function selector, the
+   transaction-derived context (including `effectivePriorityFeePerGas` at the executing block's base
+   fee and `msg.sender == ctx.sender`), empty `payer_data`, the canonical ABI encoding of `true`, and
+   the specified failure and rollback conditions. A `payer_data` holding another function's
+   selector MUST NOT change which function is called.
 
 7. **Registry interface detection.** Verify all three probes for initial deposits and top-ups,
    including `lockFor` by another account. Check the payer target, Registry caller, per-call gas
@@ -438,9 +529,14 @@ specified above:
    Contract-payer transaction authorization performs the specified funding checks and `willPay` call
    without an additional ERC-165 probe.
 
-8. **Payload shape.** Reject RLP lists with fewer or more than 14 fields.
+8. **Registry lifecycle.** `withdraw` with `amount != lock_balance` reverts. A vault with a
+   pending withdrawal fails the funding check from the next block on and rejects `lock`. `claim`
+   before `withdraw_ready_block` reverts, and at or after it pays `min(pending, lock_balance)` and
+   clears both withdrawal fields. Settlement writes only `lock_balance`.
 
-9. **Field constraints.** Reject a zero or incorrectly sized `payer`. Enforce the fee inequalities
+9. **Payload shape.** Reject RLP lists with fewer or more than 14 fields.
+
+10. **Field constraints.** Reject a zero or incorrectly sized `payer`. Enforce the fee inequalities
    and the unsigned 64-bit bounds for `chain_id`, `nonce`, `gas_limit`, and both fee fields.
 
 The following vector tests encoding and EOA signature recovery; it does not assert successful
@@ -476,6 +572,30 @@ valid and how it changes state. Sponsored fees accrue during execution and are s
 queue policy remains outside the scope of this EIP. Clients may choose their internal execution
 scheduling while preserving the validity decisions, state transitions, and receipts specified here.
 
+The specification separates three layers. The transaction format, signing domains, authorization
+rules, funding invariant, settlement, and `SponsorRegistry` storage layout are consensus rules and
+are fixed here. The block gas bound `B`, the per-transaction cap `G`, and the withdrawal delay are
+chain parameters, because EVM chains bound block contents in different ways. Mempool policy,
+execution scheduling, Registry administration, and fee distribution beyond the block fee recipient
+are left to implementations.
+
+### Chain parameters
+
+The water level must bound what one block can bill a payer. On Ethereum, the block gas limit gives
+that bound directly. Chains that cap the number of transactions per block, or that otherwise size
+blocks differently, may use any bound they can guarantee. A looser bound requires payers to lock
+more, but does not weaken the invariant that settlement can always collect what is owed.
+
+### Order-then-execute chains
+
+This EIP makes a transaction that fails funding or payer authorization invalid, so a block producer
+must leave it out. That fits chains that execute transactions while building a block. Some
+high-throughput EVM chains commit to transaction order before executing it, and cannot remove a
+transaction whose authorization fails at execution time. Such a chain has to include the
+transaction as a failed execution, and the payer, having authorized nothing, cannot be charged for
+it. The reference implementation charges these failures to the sender, bounded by the gas limit the
+sender signed. That behavior is outside this specification.
+
 ### Payer pays gas, sender pays value
 
 Separating gas funding from `value` transfer allows a `payer` to fund execution while the `sender`
@@ -484,6 +604,45 @@ remains responsible for transferred `value`. Block-level vault settlement avoids
 independent transactions. The previous-block funding snapshot gives those transactions a common
 funding check; its cost is that a top-up cannot fund sponsorship in the same block. A contract
 `payer` that updates shared quota state can still introduce execution dependencies.
+
+The block fee recipient is credited at settlement rather than after each transaction for the same
+reason: crediting it per transaction would make every sponsored transaction write the same account.
+The Registry's native balance is debited by the same amount as `lock_balance`, so settlement
+neither creates nor strands ether.
+
+### SponsorRegistry design
+
+Withdrawal is a full exit in two steps. A pending withdrawal removes the payer from sponsorship
+immediately, while the funds stay debitable for transactions already admitted. A partial
+withdrawal would stop sponsorship just the same, and would leave `claim` to interpret a remainder
+whose size depends on settlement in between. `withdraw` takes an explicit `amount` equal to the
+balance, so a caller whose balance was debited since it last read the vault gets a revert instead
+of a smaller payout. `claim` pays `min(pending, lock_balance)` so that a debited balance pays out
+less instead of trapping funds. `withdraw_pending_amount` stays a full `uint256` rather than a flag
+so that partial withdrawals can be added later without changing the storage layout.
+
+### Contract payer calling convention
+
+The client, not the sender, encodes the `willPay` call. If the transaction supplied the calldata,
+the sender could call any function on the payer that returns a non-zero word, or describe a
+transaction different from the one being billed. With the context built from the transaction, a
+payer's limits on gas, fees, destination, and value are limits on what it is billed for.
+`payerData` is the only field the sender controls.
+
+`effectivePriorityFeePerGas` gives the tip the payer will actually be billed in the executing
+block, so a payer's price policy needs no base-fee arithmetic. The cost is that the signed
+`max_priority_fee_per_gas` cannot be recovered from it, and the value differs between admission and
+execution, which run against different blocks. All nodes executing a given block still compute the
+same value.
+
+The caller of `willPay` is `sender`, so that a payer can key quotas and allowlists on the real
+originator. The consequences are covered under Security Considerations.
+
+### Fee field widths
+
+`chain_id`, `nonce`, `gas_limit`, and both fee fields are limited to 64 bits. A fee of
+`2^64 - 1` wei per gas is far above any realistic price, and fixed-width fields simplify
+`PaymentContext` and water-level arithmetic. `value` remains 256-bit.
 
 ### ECDSA sender and account-based payer authorization
 
@@ -516,8 +675,37 @@ required: the `sender` signs `TX_TYPE ‖ rlp(...)`, and the `payer` signs
 
 ### Transaction type
 
-`TX_TYPE` is `0x53`. The type byte identifies the sponsored transaction envelope and forms part of
-both signing preimages.
+`0x53` is a provisional value used by the test vector; the final type byte is expected to be
+assigned during the EIP process. The type byte forms part of both signing preimages, so the test
+vector must be regenerated if it changes.
+
+### Relationship to other proposals
+
+**EIP-8141 (Frame Transaction).** EIP-8141 is a general transaction format for account abstraction
+and post-quantum authentication, in which sponsorship is one capability among many, expressed
+through `VERIFY` frames and the `APPROVE` instruction. This EIP does not modify EIP-8141 and is not
+an alternative to it. It addresses none of signature agility, batching, account migration, or
+post-quantum keys. Its scope is one case: an ECDSA or EIP-7702-delegated sender whose gas is paid by
+another account. The two proposals differ in how that case is handled:
+
+- *Payer funding.* In EIP-8141, `APPROVE` collects the transaction's maximum cost from the payer and
+  the unused portion is refunded after execution. Its public mempool admits only transactions in
+  which the sender pays, because a shared payer could invalidate many pending transactions by
+  spending its balance. This EIP checks funding against a vault snapshot from the previous block and
+  settles once per block, so a payer's activity in block `N` cannot change the funding result for
+  its transactions in block `N`.
+- *EOA payer scope.* An EOA payer here signs only the gas terms (`chain_id`, `sender`, `nonce`, fee
+  fields, `gas_limit`) and leaves the call to the sender's signature.
+- *Contract payers.* `willPay` may read and write the payer's own state, and accepted writes persist
+  even if the body reverts. This allows on-chain quota policies without an off-chain signer.
+
+The two transaction types can be activated independently or together. Nothing in this EIP
+constrains the frame transaction format, its opcodes, or its mempool rules.
+
+**Other prior work.** EIP-2711 (withdrawn) proposed a sponsored transaction type with a second
+signature. ERC-4337 paymasters and relayers using EIP-7702 delegation provide sponsorship without a
+new transaction type, but route execution through a contract and do not make the sender the
+transaction origin.
 
 ## Backwards Compatibility
 
@@ -533,6 +721,16 @@ both signing preimages.
 - A transaction where `payer` equals `sender` still uses sponsored-transaction authorization,
   `payer_data` gas charging, and `SponsorRegistry` settlement. It does not become an ordinary
   EIP-1559 transaction.
+
+## Reference Implementation
+
+A client implementation runs on the Pharos network, with `SponsorRegistry` written in Solidity
+(link TBD). It instantiates the chain parameters as `B = M * G`, where `M` is Pharos's maximum
+number of transactions per block, and `G` is its governed per-transaction gas cap. Because Pharos
+orders transactions before executing them, it handles funding and authorization failures at
+execution as described in [Order-then-execute chains](#order-then-execute-chains) rather than as
+invalid transactions. It also records priority fees per block proposer and distributes them per
+epoch, instead of crediting a block fee recipient.
 
 ## Security Considerations
 
@@ -563,10 +761,10 @@ both signing preimages.
   presenting the sender signature should also show the designated payer, destination, value,
   calldata, and access list.
 
-- **Authorization interpretation.** The payer account code determines whether `payer_data` is an
-  ECDSA signature or contract-specific authorization data passed as `PaymentContext.payerData`.
-  Authorization-kind fields are absent from the 14-field payload. Accepting additional fields would
-  alter transaction decoding and signature validation.
+- **Authorization interpretation.** The payer account code at validation time determines whether
+  `payer_data` is an ECDSA signature or contract-specific data passed as `PaymentContext.payerData`.
+  If the payer's code changes between signing and inclusion (for example, through an EIP-7702
+  delegation), the same `payer_data` is interpreted under the other path.
 
 - **Interface declarations.** ERC-165 reports declared interface support. A successful check does
   not establish correct contract behavior or consent to pay. Later code deployment, upgrades, or
@@ -577,3 +775,28 @@ both signing preimages.
   cannot be included in a valid block. Nodes may apply local admission, caching, and rate-limiting
   policies to limit repeated unsuccessful validation. Such policies do not change consensus
   validity.
+
+- **Mempool invalidation.** A pending transaction with an EOA payer depends on the sender's nonce
+  and balance, the payer's code being empty, and four vault slots. Those slots change only through
+  the payer's own Registry calls or through settlement. A withdrawal request invalidates all of a
+  payer's pending transactions at once, but costs the payer a transaction to do so. A contract
+  payer's `willPay` may read any state, so its verdict at admission is optimistic: any state change
+  can turn it into a decline. Nodes SHOULD simulate `willPay` against the current head within the
+  `G` cap, limit the number of pending transactions per contract payer, and revalidate on new
+  heads. Nodes MAY decline to propagate transactions with contract payers. Public mempool rules for
+  contract payers are an open question.
+
+- **`willPay` caller.** `willPay` runs with `sender` as `msg.sender` and `tx.origin`, but the
+  sender has consented to nothing beyond having its gas paid. A payer that reuses an entry point
+  gated on `msg.sender` grants that entry point to anyone who names it as payer. The sender can
+  also call `willPay` directly in an ordinary transaction, with any context, and the payer cannot
+  tell that call from a protocol call. A payer MUST NOT let a direct call produce effects that go
+  beyond the caller's own accounting.
+
+- **`payerData` trust.** `payerData` is the one context field the sender controls. A payer that
+  acts on it, for example a voucher or coupon identifier, is trusting the sender unless the data
+  carries its own authentication.
+
+- **Settlement writes.** Settlement changes `lock_balance` without executing Registry code. Contract
+  logic that caches or aggregates `lock_balance` will drift. The Registry storage layout cannot be
+  changed by an ordinary contract upgrade without a corresponding protocol change.
